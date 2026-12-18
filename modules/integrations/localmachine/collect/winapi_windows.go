@@ -374,7 +374,7 @@ func LsaClose(hPolicy syscall.Handle) error {
 // );
 // https://docs.microsoft.com/en-us/windows/desktop/api/ntsecapi/nf-ntsecapi-lsaenumerateaccountrights
 func LsaEnumerateAccountRights(hPolicy syscall.Handle, sid *syscall.SID) ([]string, error) {
-	var rights uintptr
+	var rights *_LSA_UNICODE_STRING
 	var count uint32
 	status, _, _ := lsaEnumerateAccountRights.Call(
 		uintptr(hPolicy),
@@ -389,10 +389,9 @@ func LsaEnumerateAccountRights(hPolicy syscall.Handle, sid *syscall.SID) ([]stri
 		}
 		return nil, errno
 	}
-	defer LsaFreeMemory(rights)
-	var userRights []string
-	rs := (*[1 << 16]_LSA_UNICODE_STRING)(unsafe.Pointer(rights))[:count:count] //nolint
-	for _, r := range rs {
+	defer LsaFreeMemory(uintptr(unsafe.Pointer(rights)))
+	userRights := make([]string, 0, count)
+	for _, r := range unsafe.Slice(rights, count) {
 		userRights = append(userRights, UTF16PtrToStringN((*uint16)(r.Buffer), int(r.Length/2)))
 	}
 	return userRights, nil
@@ -408,13 +407,15 @@ func LsaEnumerateAccountRights(hPolicy syscall.Handle, sid *syscall.SID) ([]stri
 // );
 // https://docs.microsoft.com/en-us/windows/win32/api/ntsecapi/nf-ntsecapi-lsaenumerateaccountswithuserright
 func LsaEnumerateAccountsWithUserRight(hPolicy syscall.Handle, userright string) ([]windowssecurity.SID, error) {
-	var bufferptr uintptr
+	// The buffer is an array of LSA_ENUMERATION_INFORMATION, each holding
+	// only a PSID.
+	var buffer *unsafe.Pointer
 	var count uint32
 	lsaStr := toLSAUnicodeString(userright)
 	status, _, _ := lsaEnumerateAccountsWithUserRight.Call(
 		uintptr(hPolicy),
 		uintptr(unsafe.Pointer(&lsaStr)),
-		uintptr(unsafe.Pointer(&bufferptr)),
+		uintptr(unsafe.Pointer(&buffer)),
 		uintptr(unsafe.Pointer(&count)),
 	)
 	if status != _STATUS_SUCCESS {
@@ -424,12 +425,10 @@ func LsaEnumerateAccountsWithUserRight(hPolicy syscall.Handle, userright string)
 		}
 		return nil, errno
 	}
-	defer LsaFreeMemory(bufferptr)
+	defer LsaFreeMemory(uintptr(unsafe.Pointer(buffer)))
 
-	var users []windowssecurity.SID
-
-	for i := 0; i < int(count); i++ {
-		nativesid := ((*[32768]unsafe.Pointer)(unsafe.Pointer(bufferptr)))[i]
+	users := make([]windowssecurity.SID, 0, count)
+	for _, nativesid := range unsafe.Slice(buffer, count) {
 		sid, err := windowssecurity.SIDFromPtr(nativesid)
 		if err != nil {
 			return nil, err
@@ -552,22 +551,11 @@ func (b BOOL) boolean() bool {
 	return false
 }
 
-// UTF16PtrToStringN converts a UTF-16 encoded C-String
-// into a Go string. The n specifies the length of the string.
-// This function supports only wide-character strings in UTF-16; not UTF-8.
+// UTF16PtrToStringN converts n UTF-16 code units at wstr into a Go string.
+// The buffer need not be NUL-terminated.
 func UTF16PtrToStringN(wstr *uint16, n int) string {
-	if wstr != nil {
-		us := make([]uint16, 0, n)
-		i := 0
-		for p := uintptr(unsafe.Pointer(wstr)); ; p += 2 {
-			//nolint
-			u := *(*uint16)(unsafe.Pointer(p))
-			us = append(us, u)
-			i++
-			if i > n {
-				return string(utf16.Decode(us))
-			}
-		}
+	if wstr == nil || n <= 0 {
+		return ""
 	}
-	return ""
+	return string(utf16.Decode(unsafe.Slice(wstr, n)))
 }
